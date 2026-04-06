@@ -10,11 +10,10 @@ const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 
 app.use(express.json());
 
-// CORS (pentru cazul când paginile sunt deschise din alt origin, ex. Live Server)
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Password, Authorization');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
 });
@@ -33,19 +32,54 @@ function addDaysIso(days) {
   return d.toISOString();
 }
 
+function toBase64Url(buf) {
+  return Buffer.from(buf)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+function fromBase64Url(str) {
+  const s = String(str ?? '').replace(/-/g, '+').replace(/_/g, '/');
+  const pad = s.length % 4 === 0 ? '' : '='.repeat(4 - (s.length % 4));
+  return Buffer.from(s + pad, 'base64');
+}
+
 function hashPassword(password) {
+
   const salt = crypto.randomBytes(16);
-  const hash = crypto.scryptSync(String(password), salt, 64);
-  return `${salt.toString('hex')}:${hash.toString('hex')}`;
+  const hash = crypto.scryptSync(String(password), salt, 16);
+  return `${toBase64Url(salt)}:${toBase64Url(hash)}`;
 }
 
 function verifyPassword(password, stored) {
   try {
-    const [saltHex, hashHex] = String(stored).split(':');
-    if (!saltHex || !hashHex) return false;
+    const [saltPart, hashPart] = String(stored).split(':');
+    if (!saltPart || !hashPart) return false;
 
-    const salt = Buffer.from(saltHex, 'hex');
-    const expected = Buffer.from(hashHex, 'hex');
+    const isHex =
+      /^[0-9a-f]+$/i.test(saltPart) &&
+      /^[0-9a-f]+$/i.test(hashPart) &&
+      saltPart.length % 2 === 0 &&
+      hashPart.length % 2 === 0;
+
+    let salt;
+    let expected;
+
+    if (isHex) {
+      salt = Buffer.from(saltPart, 'hex');
+      expected = Buffer.from(hashPart, 'hex');
+    } else {
+      salt = fromBase64Url(saltPart);
+      expected = fromBase64Url(hashPart);
+      if (!salt.length || !expected.length) {
+        salt = Buffer.from(saltPart, 'base64');
+        expected = Buffer.from(hashPart, 'base64');
+      }
+    }
+    if (!salt.length || !expected.length) return false;
+
     const actual = crypto.scryptSync(String(password), salt, expected.length);
     return crypto.timingSafeEqual(expected, actual);
   } catch {
@@ -80,7 +114,6 @@ async function getUserByToken(db, token) {
   return row || null;
 }
 
-// API
 app.post('/api/register', async (req, res) => {
   const name = String(req.body?.name ?? '').trim();
   const email = normalizeEmail(req.body?.email);
@@ -116,6 +149,24 @@ app.post('/api/register', async (req, res) => {
 app.post('/api/login', async (req, res) => {
   const email = normalizeEmail(req.body?.email);
   const password = String(req.body?.password ?? '');
+
+  if (!email) return res.status(400).json({ ok: false, error: 'Completează câmpul „Email”.' });
+  if (!password) return res.status(400).json({ ok: false, error: 'Completează câmpul „Parolă”.' });
+
+  const db = await getDb();
+  const user = await db.get('SELECT id, name, email, password_hash FROM users WHERE email = ?', email);
+
+  if (!user || !verifyPassword(password, user.password_hash)) {
+    return res.status(401).json({ ok: false, error: 'Email sau parolă incorecte.' });
+  }
+
+  const token = await createSession(db, user.id);
+  return res.json({ ok: true, token, user: { name: user.name, email: user.email } });
+});
+
+app.get('/api/login', async (req, res) => {
+  const email = normalizeEmail(req.query?.email);
+  const password = String(req.headers['x-password'] ?? req.query?.password ?? '');
 
   if (!email) return res.status(400).json({ ok: false, error: 'Completează câmpul „Email”.' });
   if (!password) return res.status(400).json({ ok: false, error: 'Completează câmpul „Parolă”.' });
@@ -186,7 +237,6 @@ app.post('/api/messages', async (req, res) => {
   return res.json({ ok: true });
 });
 
-// Lab 4: afișare date din DB în tabele (utilizatori + mesaje)
 app.get('/api/admin/data', async (req, res) => {
   const token = String(req.query?.token ?? '').trim();
   const db = await getDb();
@@ -194,7 +244,7 @@ app.get('/api/admin/data', async (req, res) => {
   if (!user) return res.status(401).json({ ok: false, error: 'Neautorizat.' });
 
   const users = await db.all(
-    `SELECT id, name, email, created_at
+    `SELECT id, name, email, password_hash, created_at
      FROM users
      ORDER BY id DESC
      LIMIT 50`
@@ -210,11 +260,109 @@ app.get('/api/admin/data', async (req, res) => {
   return res.json({ ok: true, users, messages });
 });
 
-// Static site
+async function listTasks(db) {
+  const rows = await db.all(
+    `SELECT id, text, time, priority, done
+     FROM tasks
+     ORDER BY id DESC`
+  );
+
+  return rows.map((r) => ({
+    text: r.text,
+    time: r.time ?? '',
+    priority: r.priority ?? '',
+    done: !!r.done,
+  }));
+}
+
+app.get('/get_tasks.exe', async (req, res) => {
+  const db = await getDb();
+  const tasks = await listTasks(db);
+  return res.json({ status: 'ok', tasks });
+});
+
+app.post('/add_task.exe', async (req, res) => {
+  const text = String(req.body?.text ?? req.body?.taskText ?? '').trim();
+  const time = String(req.body?.time ?? req.body?.taskTime ?? '').trim();
+  const priority = String(req.body?.priority ?? req.body?.taskPriority ?? '').trim();
+
+  if (!text) return res.status(400).json({ status: 'error', error: 'Text lipsă.' });
+
+  const db = await getDb();
+  await db.run(
+    'INSERT INTO tasks(text, time, priority, done, created_at) VALUES(?,?,?,?,?)',
+    text,
+    time,
+    priority,
+    0,
+    nowIso()
+  );
+
+  const tasks = await listTasks(db);
+  return res.json({ status: 'ok', tasks });
+});
+
+app.post('/update_task.exe', async (req, res) => {
+  const rawIndex = req.body?.index;
+  const rawDone = req.body?.done;
+
+  const index = Number(rawIndex);
+  if (!Number.isFinite(index) || index < 0) {
+    return res.status(400).json({ status: 'error', error: 'Index invalid.' });
+  }
+
+  const done = rawDone === true || rawDone === 1 || rawDone === '1' || rawDone === 'true';
+
+  const db = await getDb();
+  const rows = await db.all(
+    `SELECT id
+     FROM tasks
+     ORDER BY id DESC`
+  );
+  const target = rows[index];
+  if (!target) return res.status(404).json({ status: 'error', error: 'Task inexistent.' });
+
+  await db.run('UPDATE tasks SET done = ? WHERE id = ?', done ? 1 : 0, target.id);
+  const tasks = await listTasks(db);
+  return res.json({ status: 'ok', tasks });
+});
+
+app.post('/delete_task.exe', async (req, res) => {
+
+  const rawIndex = req.body?.index;
+  const rawId = req.body?.id;
+
+  const db = await getDb();
+
+  if (rawId != null && String(rawId).trim() !== '') {
+    const id = Number(rawId);
+    if (!Number.isFinite(id)) return res.status(400).json({ status: 'error', error: 'ID invalid.' });
+    await db.run('DELETE FROM tasks WHERE id = ?', id);
+    const tasks = await listTasks(db);
+    return res.json({ status: 'ok', tasks });
+  }
+
+  const index = Number(rawIndex);
+  if (!Number.isFinite(index) || index < 0) {
+    return res.status(400).json({ status: 'error', error: 'Index invalid.' });
+  }
+
+  const rows = await db.all(
+    `SELECT id
+     FROM tasks
+     ORDER BY id DESC`
+  );
+  const target = rows[index];
+  if (!target) return res.status(404).json({ status: 'error', error: 'Task inexistent.' });
+
+  await db.run('DELETE FROM tasks WHERE id = ?', target.id);
+  const tasks = await listTasks(db);
+  return res.json({ status: 'ok', tasks });
+});
+
 const staticRoot = path.join(__dirname, '..');
 app.use(express.static(staticRoot));
 
-// Default: serve index.html
 app.get('/', (req, res) => {
   res.sendFile(path.join(staticRoot, 'index.html'));
 });
