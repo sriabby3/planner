@@ -6,7 +6,7 @@ async function main() {
   const db = await getDb();
 
   const users = await db.all(
-    `SELECT id, name, email, created_at
+    `SELECT id, name, email, password_hash, created_at
      FROM users
      ORDER BY id DESC
      LIMIT 50`

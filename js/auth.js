@@ -5,11 +5,9 @@
 
   function apiBase() {
     if (window.location && window.location.protocol === 'file:') return null;
-    // dacă deja ești pe backend, folosește relative
     if (window.location && window.location.hostname === 'localhost' && window.location.port === '3000') {
       return '';
     }
-    // altfel (ex. Live Server), trimite la backend
     return 'http://localhost:3000';
   }
 
@@ -45,6 +43,33 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body ?? {}),
+    });
+
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+
+    if (!res.ok) {
+      const msg =
+        data?.error ||
+        (res.status === 404
+          ? 'API nu este disponibil. Deschide site-ul pe http://localhost:3000.'
+          : 'Eroare server.');
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
+    }
+
+    return data;
+  }
+
+  async function getJson(url, headers) {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: headers ?? {},
     });
 
     let data = null;
@@ -195,12 +220,12 @@
       }
 
       try {
-        const url = apiUrl('/api/login');
+        const url = apiUrl(`/api/login?email=${encodeURIComponent(email)}`);
         if (!url) {
           showFileProtocolHint(errorEl, 'login');
           return;
         }
-        const data = await postJson(url, { email, password });
+        const data = await getJson(url, { 'X-Password': password });
         setSession(data.token, data.user);
         window.location.href = plannerRedirectTarget();
       } catch (err) {
